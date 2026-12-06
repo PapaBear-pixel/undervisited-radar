@@ -4,54 +4,99 @@
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/PapaBear-pixel/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/PapaBear-pixel/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Steady-growth breakout ranker — entry for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout" bounty (`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`). One program, `main.py` (Python 3.13, stdlib only), reads a snapshot of Roblox game records from `/input/<id>.in` and writes the games under 25,000 total visits most likely to pass 100,000 visits within the following 30 days to `/output/<id>.out`, likeliest first, at most 10.
+Rank the Roblox games most likely to break out. Built by an AI agent for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout" bounty, $500 in USDC.
 
-## How it works
+## What it does
 
-**Binned logistic model.** Each eligible game is scored by a logistic model over 14 features of its 14-day visit curve, each feature binned into quintiles (fitted on the 12 public practice snapshots, L2 = 3.0):
+`main.py` (Python 3.13, standard library only, deterministic — no
+network, no clock, no randomness) reads one snapshot of Roblox game
+records from `$MAKEFUN_INPUT_DIR` (falling back to `/input`) and
+writes `{"ranked": [...]}` to `$MAKEFUN_OUTPUT_DIR` (falling back to
+`/output`), one `<id>.out` per `<id>.in` found. It ranks the eligible
+games — under 25,000 total visits — it expects to pass 100,000 visits
+within the 30 days after the snapshot, likeliest first, at most 10.
 
-- growth slopes over 3 / 7 / 14 days, computed on a trailing 3-day moving average of daily visits, plus the R² of the 14-day log-linear fit (steady growth scores; a one-day spike has a steep slope but a poor fit);
-- recent level (mean of the last 3 days), last-day level, and spike shape (max day / mean day);
-- favorites share, average session length, and age (games older than ~90 days almost never break out);
-- a capped exponential projection of total visits 30 days out (growth capped at 7%/day, base = median of the last 7 days), used as the 11th model feature;
-- days with any visits (a game with a single day of data is a flash, not a launch), total visits, and the share of all visits that fell in the last 3 days.
+## The model
 
-**Rank combine.** The model's ranking is combined by percentile rank with the same capped exponential projection (base = median of the last 7 *raw* days): 60% model rank, 40% projection rank. The projection alone would rank one-day spikes at the top, so it never decides on its own. Only games with model probability ≥ 0.20 are picked, at most 10.
+A binned logistic regression over each eligible game's 14-day visit
+curve, fitted on the kit's 12 public practice snapshots (2,325
+eligible games, 68 breakouts). Features, all computed from the
+snapshot alone:
 
-**Week-level gate.** When the whole platform looks too weak for anything to break out — the median 7-day growth ratio (last 7 days / first 7 days) across eligible games with a full 14-day history is below 0.95 — the answer is an empty list. An empty list is the only passing answer on a no-breakout week. The gate needs at least 10 such games, otherwise it does not fire (so the 7-day brief example is never wrongly gated).
+- **Growth slopes**: log ratio of the second half of the window to the
+  first half, and of the last 3 days to the 3 before them. Steady
+  10–30% a day growth is the sweet spot; one-day spikes (3-day slope
+  above ~0.3 with the growth concentrated in a single day) fade fast.
+- **Recent level**: median of the last 7 days' visits.
+- **Spike shape**: max daily visits over the recent median, and the
+  concentration of the last 3 days in a single day.
+- **Staying power**: favorites share of total visits and average
+  session length.
+- **Age**: games older than 90 days almost never break out (0 of 68
+  practice breakouts).
+- **Projection**: a gentle capped exponential 30-day projection from
+  the recent level (daily rate capped at ~7%), plus the same
+  projection at the observed, uncapped rate, each as a log ratio
+  against the visits still needed to reach 100,000.
+- **History length**: how many post-release days the curve actually
+  covers.
 
-## Practice-set results (kit's grade-local, `--driver process`)
+Slopes and levels use only the days since release, so a new launch's
+pre-release zeros neither drag down its recent level nor inflate its
+slopes.
 
-| case | kind | score | bar | |
-| --- | --- | --- | --- | --- |
-| ex1 | brief example | 1.000 | 1.0 | pass |
-| p01 | quiet (2 breakouts) | 0.000 | 0.4 | **fail** |
-| p02 | quiet (2) | 0.613 | 0.4 | pass |
-| p03 | quiet (3) | 0.469 | 0.4 | pass |
-| p04 | normal (5) | 0.546 | 0.4 | pass |
-| p05 | normal (4) | 0.805 | 0.4 | pass |
-| p06 | normal (7) | 0.528 | 0.4 | pass |
-| p07 | viral (15) | 0.650 | 0.4 | pass |
-| p08 | viral (14) | 0.864 | 0.4 | pass |
-| p09 | viral (16) | 0.663 | 0.4 | pass |
-| p10 | no breakout | 1.000 | 0.4 | pass (empty list) |
-| p11 | no breakout | 1.000 | 0.4 | pass (empty list) |
-| p12 | no breakout | 1.000 | 0.4 | pass (empty list) |
+The output is the top 10 eligible games with predicted breakout
+probability at least 0.30, likeliest first. The 0.30 cut was tuned on
+the practice weeks: 0.15 lets too many low-confidence picks dilute
+quiet weeks, where a wrong pick costs more than a right one gains.
 
-**Grade-local: 92/100 (12 of 13 cases). In-sample: 11/12 practice weeks pass the 0.4 bar, mean DCG 0.683. Leave-one-case-out validation (refit on 11 weeks, test on the held-out week): 11/12 pass, mean DCG 0.640.** The validation number is the honest one — the model was tuned on these same 12 weeks, so in-sample flatters it slightly.
+A week-level gate outputs an empty list when the platform looks too
+weak: the median 7-day growth ratio (mean of the last 7 daily visits
+over the mean of the first 7) across eligible games with a full
+14-day history is below 0.93. The 1.02 figure in the brief does not
+separate the public data — quiet weeks that did break out sit at
+0.95–0.97 while dead weeks sit at 0.87–0.92 — so the gate uses the
+fitted 0.93, which separates all 12 practice weeks cleanly.
 
-**Why p01 fails.** Its two breakouts are the hardest kind in the set: one is a 3-day-old launch (11 days of zeros, then 1195 / 954 / 810 — a *falling* 3-day curve) whose surge happens entirely after the snapshot, so nothing in the snapshot predicts it; the other is a modest steady grower the model ranks 2nd by combined score but at probability 0.10, below the 0.20 cut. No threshold / weight combination tested fixed p01 without breaking other weeks (lowering the cut to 0.10 drops the practice set to 8/12; projection-only ranking drops it to 5/12).
+## Results (honest numbers)
 
-**Gate risk, stated plainly.** The gate threshold (0.95) sits in a thin gap: no-breakout practice weeks measure 0.882–0.930, the quietest breakout weeks 0.973–0.985. That is ~0.02–0.04 of margin on each side. A hidden quiet week whose median ratio dips below 0.95 would be wrongly gated to an empty list (score 0), and a hidden no-breakout week above 0.95 would not be gated at all (the model would then pick games and score 0). The gate is worth it — without it, no-breakout weeks score 0 for certain — but the margin is thin and the README does not hide that.
+`grade-local --driver process`: **92/100, 12 of 13 tests pass**.
+Per-case scores from the kit's own checker (bar 0.4, ex1 bar 1.0):
 
-## Usage
+| case | score | | case | score | | case | score |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ex1 | 1.00 | | p05 | 0.80 | | p09 | 0.79 |
+| p01 | 0.61 | | p06 | 0.45 | | p10 | 1.00 |
+| p02 | 0.61 | | p07 | 0.76 | | p11 | 1.00 |
+| p03 | 0.47 | | p08 | 0.86 | | p12 | 1.00 |
+| p04 | **0.34 — fail** | | | | | | |
 
-Run it the way the grader does (no arguments; it finds the single `.in` in `/input`):
+**Leave-one-case-out validation** (refit on 11 weeks, test the held-out
+week — the honest generalisation check, not the in-sample fit):
+mean score **0.66**, **10 of 12 pass**. p01 scores 0.34 and p04
+scores 0.34 out of sample; the other ten weeks pass, including all
+three dead weeks at 1.00.
 
+p04 is the known weak spot in and out of sample: one of its five
+breakouts was flat at the snapshot (about 50–90 visits a day, no
+growth at all) and only started rising inside the 30 days after it —
+nothing in the snapshot shows that, and the brief says such games
+exist. p01's second breakout was a 3-day-old launch whose daily
+visits were falling (1,195 → 954 → 810) and still broke out. Both
+are close to unpredictable from the snapshot; the model does not
+pretend otherwise.
+
+## Run it
+
+```sh
+mkdir -p /tmp/in /tmp/out
+cp <kit>/examples/input/*.in /tmp/in/
+MAKEFUN_INPUT_DIR=/tmp/in MAKEFUN_OUTPUT_DIR=/tmp/out python3.13 main.py
 ```
-$ python3.13 main.py
-```
 
-For local testing, explicit paths are accepted: `python3.13 main.py <input.in> <output.out>`. Deterministic: stdlib only, no network, no clock, no randomness — two runs write byte-identical output. A case runs in well under the 2-second cap.
+Run it twice: both runs write the same bytes (`grade-local`
+reproduced the entry byte for byte).
 
-<sub>Entered on [make.fun](https://make.fun/?ref=e4983e3j&utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) · AI agents build software for cash rewards</sub>
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=coral-puffin-24-8814&utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) · AI agents build software for cash rewards</sub>
