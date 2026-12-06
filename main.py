@@ -1,183 +1,201 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games under 25,000 visits most likely
-to pass 100,000 visits within 30 days of the snapshot.
+"""Undervisited Radar: rank the Roblox games most likely to break out.
 
-Approach (fitted on the 12 public practice snapshots, leave-one-case-out
-validated): a binned logistic model scores each eligible game from its
-14-day visit curve (growth slopes over 3/7/14 days, recent level, spike
-shape, favorites share, session length, age), combined 50/50 by rank with
-a capped exponential projection of its next 30 days. The top 10 games with
-model probability >= 0.15 are picked, likeliest first. A week-level gate
-outputs an empty list when the whole platform looks too weak for anything
-to break out (an empty list is the only passing answer on such a week).
+Reads one snapshot from MAKEFUN_INPUT_DIR (default /input) and writes
+{"ranked": [...]} to MAKEFUN_OUTPUT_DIR (default /output), one .out file
+per .in file. Stdlib only, deterministic, no network, no clock, no randomness.
 
-Input:  /input/<id>.in (or $MAKEFUN_INPUT_DIR), one JSON snapshot per file.
-Output: /output/<id>.out (or $MAKEFUN_OUTPUT_DIR), {"ranked": [...]}.
+Model: a binned logistic model over each eligible game's 14-day visit curve
+(slopes, curve smoothness, spike shape, recent level, favorites share,
+session length, age, total visits, short-term momentum, consistency, and a
+capped exponential projection of the next 30 days), fitted on the 12 public
+practice snapshots. Its ranking is combined 45/55 by rank with a gentle
+capped exponential projection (daily growth capped at 7%, base = median of
+the last 7 days), which rewards steady growers and starves one-day spikes.
+The top 10 games with model probability >= 0.15 are listed, likeliest first.
 
-Standard library only, deterministic, no network, no clock, no randomness.
+Week gate: when the whole platform looks too weak for anything to break out
+(median 7-day growth ratio across eligible games under 1.02), the answer is
+an empty list -- the only passing answer on a no-breakout week.
 """
+
 import json
 import math
 import os
-import sys
+import statistics
 
-# --- fitted model (logistic regression on binned features, trained on the
-# 12 public practice snapshots; see README for the validation numbers) ---
-S7 = [0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5]
-S3 = [0, 0.1, 0.2, 0.3, 0.5]
-S14 = [0, 0.05, 0.1, 0.15, 0.2, 0.3]
-FAV = [0.03, 0.05, 0.07, 0.09, 0.12]
-SESS = [8, 12, 16, 20, 25]
-L3 = [200, 400, 700, 1000, 1500]
-AGE = [7, 14, 30, 90]
-SPK = [1.3, 1.6, 2.0, 3.0]
-ACC = [0.8, 1.0, 1.2, 1.5]
-W = [0.012932, -0.008871, 0.099645, 0.138706, 0.107175, 0.182888, -0.355002, -0.0999, -0.147698, -0.006914, 0.004541, 0.13917, 0.030158, 0.138011, -0.054631, -0.038549, -0.220934, 0.074084, 0.26018, 0.157657, -0.046581, -0.255497, -0.083048, 0.079837, 0.239358, 0.090298, 0.064976, -0.18256, -0.085059, -0.059703, 0.114173, 0.267661, 0.048464, -0.370599, 0.030049, 0.237359, 0.314426, 0.298492, -0.216635, 0.261557, -0.067568, 0.095892, 0.082635, -0.31661, 0.261294, 0.141095, -0.056314, -0.071145, -0.322874, -0.209218, -0.137214, -0.075852, 0.140137, 0.314558, 0.274126, 0.057514, 0.117036, 0.384882]
-MU = [0.418495, 0.186667, 0.102796, 0.03871, 0.025376, 0.026237, 0.03957, 0.162151, 0.475269, 0.225806, 0.136344, 0.058925, 0.021075, 0.082581, 0.343226, 0.209032, 0.070108, 0.076989, 0.054194, 0.060215, 0.186237, 0.256774, 0.28043, 0.225376, 0.128602, 0.07828, 0.030538, 0.255484, 0.190538, 0.202151, 0.15828, 0.103226, 0.090323, 0.620645, 0.147957, 0.112688, 0.049892, 0.042581, 0.026237, 0.157419, 0.098925, 0.219355, 0.202151, 0.322151, 0.169892, 0.346667, 0.154839, 0.169032, 0.15957, 0.098065, 0.342366, 0.284301, 0.101075, 0.174194, 4.712229, 1.082297, 8.060291, 1.085661]
-SD = [0.493312, 0.389644, 0.303692, 0.192902, 0.157265, 0.159838, 0.194946, 0.368589, 0.499388, 0.418112, 0.343154, 0.235484, 0.143635, 0.275247, 0.474786, 0.406617, 0.255328, 0.266574, 0.226399, 0.237885, 0.389297, 0.436854, 0.449209, 0.41783, 0.334759, 0.268611, 0.172061, 0.436133, 0.392725, 0.401604, 0.365003, 0.304254, 0.286643, 0.485226, 0.355057, 0.316211, 0.217723, 0.20191, 0.159838, 0.364196, 0.298561, 0.413809, 0.401604, 0.4673, 0.375538, 0.475908, 0.361751, 0.37478, 0.366207, 0.297402, 0.474501, 0.451081, 0.301428, 0.379276, 1.546112, 1.930075, 1.31499, 0.160719]
-B = -5.1203
-P_THRESHOLD = 0.15
+# --- fitted model (binned logistic, fitted on the 12 public practice
+# snapshots; each feature is binned into 5 quantile bins, one weight per bin)
+FEATURES = (
+    "slope", "r2", "spike", "level", "fav", "sess", "age", "vlog",
+    "s3", "cons", "logproj",
+)
+EDGES = (
+    (-0.017435029854463917, 0.010259405124176908, 0.08511214729250313, 0.25439229483334563),
+    (0.20091491910646575, 0.469686468637286, 0.6565025234701605, 0.8690738300901331),
+    (0.3109389346160482, 0.4353180712578455, 0.707907596143066, 2.9913749681850352),
+    (3.367295829986474, 4.386184644822546, 5.216745712854225, 6.132674715659506),
+    (0.026308615049073066, 0.03962672437111171, 0.05577200577200577, 0.0752028064021048),
+    (6.8, 10.9, 14.9, 19.8),
+    (2.3978952727983707, 3.2188758248682006, 3.8918202981106265, 5.198497031265826),
+    (6.922643891475888, 7.83399634170946, 8.533853632309345, 9.290075339995036),
+    (-0.19253395406908946, -0.03077165866675366, 0.12422899996220894, 0.5011403180315269),
+    (0.3076923076923077, 0.38461538461538464, 0.5, 0.6153846153846154),
+    (8.300911001143925, 9.391883848366296, 10.464511871834864, 12.933555498318718),
+)
+WEIGHTS = (
+    (-0.5517295165300421, -0.2774525874867337, -0.4130292173024617, 0.18507983116423857, -0.2637972095156993),
+    (-0.06438033946950468, -0.590467151950655, -0.42512806229229144, -0.4154809359618109, 0.17452779000356397),
+    (-0.24750226202959666, -0.4150573765275147, -0.44125257548708074, 0.1242835833528301, -0.34140006897933584),
+    (-0.45730184294543225, -0.593434021012227, -0.635629219992212, -0.09824813380126819, 0.4636845180804419),
+    (-0.6162679547416171, -0.4286869593500653, -0.48259371669273016, 0.0005581417737219, 0.20606178933999186),
+    (-0.6000543480200152, -0.3731638808392906, -0.3360547909996942, -0.1271530770405193, 0.11549739722882185),
+    (-0.161507011786097, -0.2450666773382493, 0.10723791476012902, -0.5398336101216941, -0.48175931518478615),
+    (-0.5217674021361919, -0.17981004853578816, -0.2727049644551726, -0.017997664847140226, -0.32864861969640474),
+    (-0.6443620204877056, -0.4158601145031573, -0.21901390069545015, -0.2790169715843568, 0.23732430759997145),
+    (-0.18181578719701455, -0.4677646086419723, -0.8296815805841513, -0.26743723631009486, 0.42577051306253527),
+    (-0.4884471065122116, -0.36418270523757745, -0.6106543535442543, -0.042243277264554124, 0.18459874288789907),
+)
+BIAS = -1.4717587464291175
 
-
-def _bin_idx(v, edges):
-    for i, e in enumerate(edges):
-        if v < e:
-            return i
-    return len(edges)
-
-
-def _onehot(v, edges, x, offset):
-    x[offset + _bin_idx(v, edges)] = 1.0
-
-
-def _slope(d, w):
-    dd = [max(x, 1) for x in d[-w:]]
-    xs = list(range(w))
-    ys = [math.log(x) for x in dd]
-    mx = (w - 1) / 2
-    my = sum(ys) / w
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+PROB_FLOOR = 0.15
+GATE_MEDIAN = 1.02
+MODEL_RANK_WEIGHT = 0.45
 
 
-def _features(g, drift):
-    d = g["daily_visits"]
+def smooth(d, w=3):
+    out = []
+    for i in range(len(d)):
+        lo = i - w + 1
+        if lo < 0:
+            lo = 0
+        out.append(sum(d[lo:i + 1]) / (i + 1 - lo))
+    return out
+
+
+def loglin(d):
+    """Log-linear slope per day and R^2 of log1p(d) against the day index."""
     n = len(d)
-    last3 = sum(d[-3:]) / 3.0
-    last7 = sum(d[-7:]) / 7.0
-    if n >= 14:
-        prev7 = sum(d[-14:-7]) / 7.0
+    xs = list(range(n))
+    ys = [math.log(v + 1.0) for v in d]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    den = sum((x - mx) ** 2 for x in xs) or 1.0
+    b = num / den
+    a = my - b * mx
+    ss_tot = sum((y - my) ** 2 for y in ys) or 1.0
+    ss_res = sum((y - (a + b * x)) ** 2 for x, y in zip(xs, ys))
+    return b, max(0.0, 1.0 - ss_res / ss_tot)
+
+
+def project_total(g, rcap, base_mode):
+    """Capped exponential projection of total visits after 30 more days."""
+    d = list(g["daily_visits"])
+    sm = smooth(d)
+    r, _ = loglin(sm)
+    r = max(-0.05, min(rcap, r))
+    if base_mode == "med7":
+        base = statistics.median(d[-7:])
     else:
-        prev7 = sum(d[: max(1, n - 7)]) / max(1, n - 7)
-    x = [0.0] * 58
-    o = 0
-    for v, edges in ((_slope(d, 7), S7), (_slope(d, 3), S3), (_slope(d, 14), S14),
-                     (g["favorites"] / max(g["visits"], 1), FAV),
-                     (g["avg_session_min"], SESS), (last3, L3),
-                     (g["days_since_release"], AGE),
-                     (max(d) / max(last7, 1.0), SPK),
-                     (last3 / max(last7, 1.0), ACC)):
-        _onehot(v, edges, x, o)
-        o += len(edges) + 1
-    x[54] = math.log1p(last3)
-    x[55] = math.log(max(last7 / max(prev7, 1.0), 1e-6))
-    x[56] = math.log1p(g["visits"])
-    x[57] = drift
-    return x
-
-
-def _prob(x):
-    z = B
-    for wi, xi, mui, sdi in zip(W, x, MU, SD):
-        z += wi * (xi - mui) / sdi
-    if z > 30:
-        return 1.0
-    if z < -30:
-        return 0.0
-    return 1.0 / (1.0 + math.exp(-z))
-
-
-def _exp_projection(g):
-    """Capped exponential projection of the next 30 days' visits."""
-    dd = [max(x, 1) for x in g["daily_visits"][-7:]]
-    xs = list(range(7))
-    ys = [math.log(x) for x in dd]
-    mx = 3.0
-    my = sum(ys) / 7.0
-    sl = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / 28.0
-    sl = min(max(sl, -0.2), math.log(1.15))
-    base = math.exp(my + sl * (6 - mx))
-    r = math.exp(sl)
-    return sum(base * (r ** t) for t in range(1, 31))
-
-
-def rank_snapshot(snapshot):
-    games = snapshot["games"]
-    elig = [g for g in games if g["visits"] < 25000]
-    if not elig:
-        return []
-    est = [g for g in games if g["visits"] >= 25000]
-    if est:
-        d1 = sum(sum(g["daily_visits"][:7]) for g in est)
-        d2 = sum(sum(g["daily_visits"][7:]) for g in est)
-        drift = d2 / max(d1, 1)
+        base = sum(sm[-3:]) / min(3, len(sm))
+    if r > 0.001:
+        p30 = base * (((1.0 + r) ** 30 - 1.0) / r)
     else:
-        drift = 1.0
-    probs = [_prob(_features(g, drift)) for g in elig]
-    proj = [_exp_projection(g) for g in elig]
-    # rank by probability and by projection, averaged 50/50
-    rp = [0] * len(elig)
-    for r, j in enumerate(sorted(range(len(elig)), key=lambda j: -probs[j])):
-        rp[j] = r
-    re = [0] * len(elig)
-    for r, j in enumerate(sorted(range(len(elig)), key=lambda j: -proj[j])):
-        re[j] = r
-    order = sorted(range(len(elig)), key=lambda j: 0.5 * rp[j] + 0.5 * re[j])
-    picks = [elig[j]["id"] for j in order[:10] if probs[j] >= P_THRESHOLD]
-    # Week gate: when the whole platform is too weak for anything to break
-    # out, the only passing answer is an empty list.
-    grs = sorted(sum(g["daily_visits"][-7:]) / max(sum(g["daily_visits"][-14:-7]), 1)
-                 for g in elig)
-    medgr = grs[len(grs) // 2] if len(grs) % 2 == 1 else 0.5 * (grs[len(grs) // 2 - 1] + grs[len(grs) // 2])
-    top5 = sum(sorted(probs, reverse=True)[:5])
-    if medgr < 1.02 and top5 < 1.1:
+        p30 = base * 30.0
+    return g["visits"] + min(p30, 3000000.0)
+
+
+def game_features(g):
+    d = list(g["daily_visits"])
+    n = len(d)
+    sm = smooth(d)
+    slope, r2 = loglin(sm)
+    slope = max(-0.2, min(0.5, slope))
+    last3 = sum(d[-3:]) / min(3, n)
+    if n >= 6:
+        prev3 = sum(d[-6:-3]) / 3.0
+    elif n > 3:
+        prev3 = sum(d[:-3]) / max(1, n - 3)
+    else:
+        prev3 = 0.0
+    s3 = math.log((last3 + 1.0) / (prev3 + 1.0))
+    spike = math.log((max(d) + 1.0) / (statistics.median(d) + 1.0))
+    ups = 0
+    tot = 0
+    for i in range(1, n):
+        if d[i - 1] > 0:
+            tot += 1
+            if d[i] > d[i - 1]:
+                ups += 1
+    cons = ups / tot if tot else 0.0
+    level = math.log1p(last3)
+    fav = g["favorites"] / max(g["visits"], 1)
+    sess = g["avg_session_min"]
+    age = math.log1p(g["days_since_release"])
+    vlog = math.log1p(g["visits"])
+    logproj = math.log1p(project_total(g, 0.25, "last3sm"))
+    return [slope, r2, spike, level, fav, sess, age, vlog, s3, cons, logproj]
+
+
+def model_probability(g):
+    feats = game_features(g)
+    z = BIAS
+    for value, edges, weights in zip(feats, EDGES, WEIGHTS):
+        b = 0
+        for e in edges:
+            if value >= e:
+                b += 1
+        z += weights[b]
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+
+
+def rank_snapshot(snap):
+    games = [g for g in snap["games"] if g["visits"] < 25000]
+    if not games:
         return []
-    # Tiny snapshots (the brief's example): pick the strongest game if its
-    # projection clears 100k total visits.
-    if not picks and len(elig) <= 5:
-        j = order[0]
-        if elig[j]["visits"] + proj[j] >= 100000:
-            return [elig[j]["id"]]
-    return picks
+    # Week gate: only games with a full 14-day history count toward it;
+    # with too few such games (e.g. the 7-day brief example) it does not fire.
+    ratios = []
+    for g in games:
+        d = g["daily_visits"]
+        if len(d) >= 14:
+            ratios.append((sum(d[7:]) + 1.0) / (sum(d[:7]) + 1.0))
+    if len(ratios) >= 10 and statistics.median(ratios) < GATE_MEDIAN:
+        return []
+    scored = []
+    for idx, g in enumerate(games):
+        p = model_probability(g)
+        proj = project_total(g, 0.07, "med7")
+        scored.append((idx, p, proj))
+    by_model = sorted(scored, key=lambda t: -t[1])
+    by_proj = sorted(scored, key=lambda t: -t[2])
+    rank_model = {t[0]: i + 1 for i, t in enumerate(by_model)}
+    rank_proj = {t[0]: i + 1 for i, t in enumerate(by_proj)}
+    combined = sorted(
+        scored,
+        key=lambda t: (
+            MODEL_RANK_WEIGHT * rank_model[t[0]]
+            + (1.0 - MODEL_RANK_WEIGHT) * rank_proj[t[0]],
+            -t[1],
+        ),
+    )
+    return [games[t[0]]["id"] for t in combined[:10] if t[1] >= PROB_FLOOR]
 
 
 def main():
-    args = sys.argv[1:]
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    files = []
-    if args and os.path.isfile(args[0]):
-        files = [(os.path.splitext(os.path.basename(args[0]))[0], args[0])]
-        if len(args) > 1:
-            out_dir = args[1]
-    elif args and os.path.isdir(args[0]):
-        in_dir = args[0]
-        if len(args) > 1:
-            out_dir = args[1]
-    if not files:
-        for name in sorted(os.listdir(in_dir)):
-            if name.endswith(".in"):
-                files.append((name[:-3], os.path.join(in_dir, name)))
     os.makedirs(out_dir, exist_ok=True)
-    for case_id, path in files:
-        with open(path, "r", encoding="utf-8") as f:
-            snapshot = json.load(f)
-        picks = rank_snapshot(snapshot)
-        out_path = os.path.join(out_dir, case_id + ".out")
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"ranked": picks}) + "\n")
+    for name in sorted(os.listdir(in_dir)):
+        if not name.endswith(".in"):
+            continue
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as f:
+            snap = json.load(f)
+        ranked = rank_snapshot(snap)
+        out_name = name[:-3] + ".out"
+        with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as f:
+            json.dump({"ranked": ranked}, f)
+            f.write("\n")
 
 
 if __name__ == "__main__":

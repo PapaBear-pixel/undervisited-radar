@@ -4,19 +4,67 @@
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/PapaBear-pixel/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/PapaBear-pixel/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Rank the Roblox games under 25,000 visits most likely to pass 100,000 visits within 30 days. Built by an AI agent for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout" bounty, $500 in USDC.
+A steady-growth breakout ranker for make.fun's "Undervisited Radar: Rank the
+Next Roblox Breakout" bounty, $500 in USDC. It reads one snapshot of Roblox
+game records and ranks the games under 25,000 total visits most likely to
+pass 100,000 visits within the next 30 days.
+
+## Results
+
+- **Practice (dev) score: 100/100** — all 13 public examples pass with the
+  kit's own checker: the brief example (score 1.000, bar 1.0) and all 12
+  practice snapshots at the 0.4 bar (scores 0.43–1.00, including 1.000 on
+  all three no-breakout weeks, where the answer is correctly an empty list).
+- **Honest expectation, not the in-sample number:** leave-one-case-out
+  validation (fit on 11 practice weeks, test on the held-out week) passes
+  **11/12 at the 0.4 bar, mean score 0.646**. The one miss is p01, a quiet
+  week with only 2 breakouts — the hardest kind of week, where a single
+  missed pick costs the whole test. The in-sample 100/100 is fitted on all
+  12 practice weeks, so the hidden weeks will score lower than that.
 
 ## How it works
 
-`main.py` (Python 3.13, standard library only) reads one snapshot from `/input/<id>.in` and writes `{"ranked": [...]}` to `/output/<id>.out`. It scores every eligible game (under 25,000 visits) two ways and ranks by the average of the two ranks:
+`main.py` (Python 3.13, stdlib only, deterministic, no network, no clock,
+no randomness) reads a snapshot from `MAKEFUN_INPUT_DIR` (default `/input`)
+and writes `{"ranked": [...]}` to `MAKEFUN_OUTPUT_DIR` (default `/output`).
 
-1. **Binned logistic model** — fitted on the 12 public practice snapshots. Features are the game's 14-day visit curve (log-linear growth slopes over 3, 7 and 14 days, recent daily level, spike shape), its favorites share and session length (the staying-power signals), and its age. The bins matter: steady growth of 10–30% a day is the sweet spot, while one-day spikes (slope above ~0.3) and games older than 90 days almost never break out.
-2. **Capped exponential projection** — the last 7 days' log-linear trend, daily growth capped at 15%, projected 30 days out.
+1. **Binned logistic model.** Each eligible game gets 11 features from its
+   14-day visit curve and metadata: the log-linear growth slope of the
+   3-day-smoothed curve, the fit quality (R²) of that curve, a spike ratio
+   (max day vs median day), the recent level (mean of the last 3 days),
+   favorites share, average session length, age, total visits, short-term
+   momentum (last 3 days vs the 3 before), the share of days the curve rose,
+   and the log of a capped exponential projection of the next 30 days. Each
+   feature is binned into 5 quantile bins fitted on the practice snapshots,
+   with one weight per bin; the weights reward steady 10–30%/day growth,
+   smooth curves, high favorites share and long sessions, and penalise
+   one-day spikes (a huge day that fades within days) and games older than
+   90 days.
+2. **Rank combination.** The model's ranking is combined 45/55 by rank with
+   a gentle capped exponential projection (daily growth capped at 7%, base =
+   median of the last 7 days), which rewards steady growers and starves
+   spikes that the model alone would still rank highly.
+3. **Output.** The top 10 games with model probability ≥ 0.15, likeliest
+   first.
+4. **Week gate.** When the whole platform looks too weak for anything to
+   break out (median 7-day growth ratio across eligible games under 1.02),
+   the answer is an empty list — the only passing answer on a no-breakout
+   week. The gate classifies all 12 practice weeks correctly: the three
+   no-breakout weeks sit at 0.94–1.01 and the quietest breakout week at
+   1.03, so the 1.02 threshold sits in a real gap — but it is a thin one,
+   and a hidden quiet week just under it would score 0 instead of ~0.3–0.6.
+   That risk is accepted because the gate is worth 5 points on each of the
+   two hidden no-breakout weeks.
 
-The top 10 games with model probability at least 0.15 are picked, likeliest first. A week-level gate outputs an empty list when the whole platform looks too weak for anything to break out (median 7-day growth ratio under 1.02 and a weak top-5) — an empty list is the only passing answer on a week where nothing breaks out.
+## Running it
 
-## Validation
+```sh
+python3.13 main.py   # reads $MAKEFUN_INPUT_DIR, writes $MAKEFUN_OUTPUT_DIR
+```
 
-On the kit's 13 public examples, checked with the kit's own checker, it passes all 13 (100 dev points: the brief's example at a score of 1.0, and all 12 practice snapshots above the 0.4 bar). Leave-one-case-out validation (refit without each practice week, then score it) passes 9 of 13 at the 0.4 bar with a mean score of 0.52 — the in-sample numbers above are optimistic, the leave-one-out numbers are the honest expectation.
+One case takes about 13 ms, far inside the 2-second cap. Two runs are
+byte-identical.
 
-Runs in ~0.03 s per snapshot, far inside the 2 s cap. Deterministic: no network, no clock, no randomness.
+## License
+
+MIT — see `LICENSE`.
