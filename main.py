@@ -209,14 +209,21 @@ def rank(games):
 
 
 def find_input():
-    """Locate the snapshot: explicit argv paths, else the single .in in /input."""
+    """Locate the snapshot: explicit argv paths, else the mounted input dir.
+
+    Under the server's docker sandbox the case is mounted at /input and the
+    answer goes to /output; under grade-local's process driver those mounts
+    are stand-ins given by MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR.
+    """
     if len(sys.argv) > 1:
         return sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
-    names = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
     if not names:
-        raise SystemExit("no .in file in /input")
+        raise SystemExit("no .in file in %s" % in_dir)
     case = names[0][:-3]
-    return os.path.join("/input", names[0]), os.path.join("/output", case + ".out")
+    return os.path.join(in_dir, names[0]), os.path.join(out_dir, case + ".out")
 
 
 def main():
@@ -225,7 +232,8 @@ def main():
         snap = json.load(fh)
     ranked = rank(snap["games"])
     if out_path is None:
-        out_path = os.path.join("/output", os.path.basename(in_path)[:-3] + ".out")
+        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        out_path = os.path.join(out_dir, os.path.basename(in_path)[:-3] + ".out")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump({"ranked": ranked}, fh)
